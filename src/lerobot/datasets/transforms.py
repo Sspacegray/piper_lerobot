@@ -179,6 +179,8 @@ class ImageTransformsConfig:
     # By default, transforms are applied in Torchvision's suggested order (shown below).
     # Set this to True to apply them in a random order.
     random_order: bool = False
+    # OpenPI parity: skip geometric transforms (RandomAffine/Crop/Rotate) on wrist cameras
+    skip_geometric_on_wrist: bool = False
     tfs: dict[str, ImageTransformConfig] = field(
         default_factory=lambda: {
             "brightness": ImageTransformConfig(
@@ -254,6 +256,33 @@ class ImageTransforms(Transform):
                 n_subset=n_subset,
                 random_order=cfg.random_order,
             )
+
+        self.wrist_tf = None
+        if cfg.enable and getattr(cfg, "skip_geometric_on_wrist", False):
+            geom_types = {"RandomAffine", "RandomCrop", "RandomResizedCrop", "RandomRotation"}
+            w_tfs = []
+            w_weights = []
+            for tf_name, tf_cfg in cfg.tfs.items():
+                if tf_cfg.weight <= 0.0 or tf_cfg.type in geom_types:
+                    continue
+                w_tfs.append(self.transforms[tf_name])
+                w_weights.append(tf_cfg.weight)
+            w_sub = min(len(w_tfs), cfg.max_num_transforms)
+            self.wrist_tf = (
+                v2.Identity()
+                if w_sub == 0
+                else RandomSubsetApply(
+                    transforms=w_tfs,
+                    p=w_weights,
+                    n_subset=w_sub,
+                    random_order=cfg.random_order,
+                )
+            )
+
+    def apply_for_camera(self, img: Any, cam_key: str) -> Any:
+        if self.wrist_tf is not None and "wrist" in cam_key.lower():
+            return self.wrist_tf(img)
+        return self.tf(img)
 
     def forward(self, *inputs: Any) -> Any:
         return self.tf(*inputs)

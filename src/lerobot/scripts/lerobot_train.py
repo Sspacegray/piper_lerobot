@@ -52,6 +52,80 @@ from lerobot.utils.utils import (
 )
 
 
+
+
+class _ModelEMA:
+    """Rank-0 FP32 Exponential Moving Average shadow weights (matches OpenPI JAX ema_decay=0.99).
+
+    Lives on CPU by default (0 GB GPU VRAM) with amortized update every `update_every` steps
+    using exact effective decay `decay ** update_every`. On checkpoint save, swaps EMA weights
+    into `policy` so `pretrained_model/model.safetensors` exports the EMA-smoothed model, then
+    restores live training weights before continuing.
+    """
+
+    def __init__(self, policy: torch.nn.Module, decay: float, update_every: int = 1, device: str = "cpu"):
+        self.decay = float(decay)
+        self.update_every = max(1, int(update_every))
+        self.eff_decay = self.decay ** self.update_every
+        self.device = torch.device(device)
+        self.updates = 0
+        self.shadow: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, param in policy.named_parameters():
+                if param.requires_grad and param.is_floating_point():
+                    self.shadow[name] = param.detach().to(device=self.device, dtype=torch.float32).clone()
+
+    @torch.no_grad()
+    def update(self, policy: torch.nn.Module, step: int) -> bool:
+        if step % self.update_every != 0:
+            return False
+        import os
+        d = self.eff_decay
+        one_minus_d = 1.0 - d
+        prev_threads = torch.get_num_threads()
+        if self.device.type == "cpu":
+            torch.set_num_threads(min(24, max(prev_threads, (os.cpu_count() or 8) // 2)))
+        try:
+            for name, param in policy.named_parameters():
+                sh = self.shadow.get(name)
+                if sh is not None:
+                    p_val = param.detach().to(device=self.device, dtype=torch.float32)
+                    sh.mul_(d).add_(p_val, alpha=one_minus_d)
+        finally:
+            if self.device.type == "cpu":
+                torch.set_num_threads(prev_threads)
+        self.updates += 1
+        return True
+
+    @torch.no_grad()
+    def swap_in(self, policy: torch.nn.Module) -> dict[str, torch.Tensor]:
+        backup: dict[str, torch.Tensor] = {}
+        for name, param in policy.named_parameters():
+            sh = self.shadow.get(name)
+            if sh is not None:
+                backup[name] = param.data.detach().to(device="cpu", copy=True)
+                param.data.copy_(sh.to(device=param.device, dtype=param.dtype))
+        return backup
+
+    @torch.no_grad()
+    def restore(self, policy: torch.nn.Module, backup: dict[str, torch.Tensor]) -> None:
+        for name, param in policy.named_parameters():
+            orig = backup.get(name)
+            if orig is not None:
+                param.data.copy_(orig.to(device=param.device, dtype=param.dtype))
+
+    def save(self, path) -> None:
+        from safetensors.torch import save_file
+        save_file({k: v.contiguous().cpu() for k, v in self.shadow.items()}, str(path))
+
+    def load(self, path) -> None:
+        from safetensors.torch import load_file
+        loaded = load_file(str(path), device=str(self.device))
+        for k, v in loaded.items():
+            if k in self.shadow:
+                self.shadow[k].copy_(v.to(device=self.device, dtype=torch.float32))
+
+
 def update_policy(
     train_metrics: MetricsTracker,
     policy: PreTrainedPolicy,
@@ -86,31 +160,23 @@ def update_policy(
     start_time = time.perf_counter()
     policy.train()
 
-    # Let accelerator handle mixed precision
-    with accelerator.autocast():
-        loss, output_dict = policy.forward(batch)
-        # TODO(rcadene): policy.unnormalize_outputs(out_dict)
-
-    # Use accelerator's backward method
-    accelerator.backward(loss)
-
-    # Clip gradients if specified
-    if grad_clip_norm > 0:
-        grad_norm = accelerator.clip_grad_norm_(policy.parameters(), grad_clip_norm)
-    else:
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            policy.parameters(), float("inf"), error_if_nonfinite=False
-        )
-
-    # Optimizer step
-    with lock if lock is not None else nullcontext():
-        optimizer.step()
-
-    optimizer.zero_grad()
-
-    # Step through pytorch scheduler at every batch instead of epoch
-    if lr_scheduler is not None:
-        lr_scheduler.step()
+    grad_norm = torch.tensor(0.0, device=accelerator.device)
+    with accelerator.accumulate(policy):
+        with accelerator.autocast():
+            loss, output_dict = policy.forward(batch)
+        accelerator.backward(loss)
+        if accelerator.sync_gradients:
+            if grad_clip_norm > 0:
+                grad_norm = accelerator.clip_grad_norm_(policy.parameters(), grad_clip_norm)
+            else:
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    policy.parameters(), float("inf"), error_if_nonfinite=False
+                )
+            with lock if lock is not None else nullcontext():
+                optimizer.step()
+            optimizer.zero_grad()
+            if lr_scheduler is not None:
+                lr_scheduler.step()
 
     # Update internal buffers if policy has update method
     if has_method(accelerator.unwrap_model(policy, keep_fp32_wrapper=True), "update"):
@@ -150,7 +216,12 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         from accelerate.utils import DistributedDataParallelKwargs
 
         ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
-        accelerator = Accelerator(step_scheduler_with_optimizer=False, kwargs_handlers=[ddp_kwargs])
+        grad_accum = max(1, int(getattr(cfg, "gradient_accumulation_steps", 1) or 1))
+        accelerator = Accelerator(
+            step_scheduler_with_optimizer=False,
+            gradient_accumulation_steps=grad_accum,
+            kwargs_handlers=[ddp_kwargs],
+        )
 
     init_logging(accelerator=accelerator)
 
@@ -209,32 +280,62 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     # Wait for all processes to finish policy creation before continuing
     accelerator.wait_for_everyone()
 
+    # Compute relative action stats + true global state stats if use_relative_actions is enabled (OpenPI parity)
+    processor_stats = dict(dataset.meta.stats)
+    if getattr(policy.config, "use_relative_actions", False) and not cfg.resume:
+        from lerobot.datasets.compute_stats import compute_global_state_stats, compute_relative_action_stats
+
+        rel_stats = compute_relative_action_stats(
+            dataset.hf_dataset,
+            dataset.meta.features,
+            chunk_size=int(getattr(policy.config, "chunk_size", 10)),
+            exclude_joints=list(getattr(policy.config, "relative_exclude_joints", ["gripper"])),
+        )
+        processor_stats["action"] = rel_stats
+        if "observation.state" in dataset.meta.features:
+            state_stats = compute_global_state_stats(dataset.hf_dataset, key="observation.state")
+            processor_stats["observation.state"] = state_stats
+            if is_main_process:
+                logging.info(
+                    "[OpenPI-Parity] Global state stats ready: q01=%s q99=%s",
+                    state_stats["q01"].round(4).tolist(),
+                    state_stats["q99"].round(4).tolist(),
+                )
+        if is_main_process:
+            logging.info(
+                "[OpenPI-Parity] Relative action stats ready: q01=%s q99=%s",
+                rel_stats["q01"].round(4).tolist(),
+                rel_stats["q99"].round(4).tolist(),
+            )
+        if is_main_process and getattr(cfg.dataset.image_transforms, "enable", False) and getattr(cfg.dataset.image_transforms, "skip_geometric_on_wrist", False):
+            logging.info("[OpenPI-Parity] Wrist camera photometric-only augmentation active (skip_geometric_on_wrist=True)")
+
     # Create processors - only provide dataset_stats if not resuming from saved processors
     processor_kwargs = {}
     postprocessor_kwargs = {}
     if (cfg.policy.pretrained_path and not cfg.resume) or not cfg.policy.pretrained_path:
-        # Only provide dataset_stats when not resuming from saved processor state
-        processor_kwargs["dataset_stats"] = dataset.meta.stats
+        processor_kwargs["dataset_stats"] = processor_stats
 
     if cfg.policy.pretrained_path is not None:
         processor_kwargs["preprocessor_overrides"] = {
             "device_processor": {"device": device.type},
-            "normalizer_processor": {
-                "stats": dataset.meta.stats,
+        }
+        if not cfg.resume:
+            processor_kwargs["preprocessor_overrides"]["normalizer_processor"] = {
+                "stats": processor_stats,
                 "features": {**policy.config.input_features, **policy.config.output_features},
                 "norm_map": policy.config.normalization_mapping,
-            },
-        }
-        processor_kwargs["preprocessor_overrides"]["rename_observations_processor"] = {
-            "rename_map": cfg.rename_map
-        }
-        postprocessor_kwargs["postprocessor_overrides"] = {
-            "unnormalizer_processor": {
-                "stats": dataset.meta.stats,
-                "features": policy.config.output_features,
-                "norm_map": policy.config.normalization_mapping,
-            },
-        }
+            }
+            processor_kwargs["preprocessor_overrides"]["rename_observations_processor"] = {
+                "rename_map": cfg.rename_map
+            }
+            postprocessor_kwargs["postprocessor_overrides"] = {
+                "unnormalizer_processor": {
+                    "stats": processor_stats,
+                    "features": policy.config.output_features,
+                    "norm_map": policy.config.normalization_mapping,
+                },
+            }
 
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=cfg.policy,
@@ -250,7 +351,26 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     step = 0  # number of policy updates (forward + backward + optim)
 
     if cfg.resume:
-        step, optimizer, lr_scheduler = load_training_state(cfg.checkpoint_path, optimizer, lr_scheduler)
+        raw_opt_pre = getattr(optimizer, "optimizer", optimizer)
+        if type(raw_opt_pre).__name__ == "ZeroRedundancyOptimizer":
+            from lerobot.utils.train_utils import (
+                TRAINING_STATE_DIR,
+                load_rng_state,
+                load_scheduler_state,
+                load_training_step,
+            )
+            ts_dir = cfg.checkpoint_path / TRAINING_STATE_DIR
+            load_rng_state(ts_dir)
+            step = load_training_step(ts_dir)
+            if lr_scheduler is not None:
+                lr_scheduler = load_scheduler_state(lr_scheduler, ts_dir)
+            shard_file = ts_dir / f"optimizer_shard_rank{accelerator.process_index}.pt"
+            if shard_file.is_file():
+                raw_opt_pre.optim.load_state_dict(torch.load(shard_file, map_location=device, weights_only=False))
+                if is_main_process:
+                    logging.info("[OpenPI-Parity] Resumed sharded optimizer from %s", ts_dir)
+        else:
+            step, optimizer, lr_scheduler = load_training_state(cfg.checkpoint_path, optimizer, lr_scheduler)
 
     num_learnable_params = sum(p.numel() for p in policy.parameters() if p.requires_grad)
     num_total_params = sum(p.numel() for p in policy.parameters())
@@ -297,9 +417,12 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
 
     # Prepare everything with accelerator
     accelerator.wait_for_everyone()
-    policy, optimizer, dataloader, lr_scheduler = accelerator.prepare(
-        policy, optimizer, dataloader, lr_scheduler
-    )
+    if type(optimizer).__name__ == "ZeroRedundancyOptimizer":
+        policy, dataloader = accelerator.prepare(policy, dataloader)
+    else:
+        policy, optimizer, dataloader, lr_scheduler = accelerator.prepare(
+            policy, optimizer, dataloader, lr_scheduler
+        )
     dl_iter = cycle(dataloader)
 
     policy.train()
@@ -323,28 +446,59 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         accelerator=accelerator,
     )
 
+    # Audit trainable parameter dtypes (catches BF16 master-weight underflow freeze!) and init Rank-0 FP32 EMA
+    model_ema = None
     if is_main_process:
+        raw_p = accelerator.unwrap_model(policy)
+        dtype_counts: dict[str, int] = {}
+        for p in raw_p.parameters():
+            if p.requires_grad:
+                dt = str(p.dtype)
+                dtype_counts[dt] = dtype_counts.get(dt, 0) + p.numel()
+        logging.info("[OpenPI-Parity] Trainable parameter dtypes: %s | mixed_precision=%s", dtype_counts, accelerator.mixed_precision)
+        ema_decay = getattr(cfg, "ema_decay", None)
+        if ema_decay is not None and 0.0 < float(ema_decay) < 1.0:
+            model_ema = _ModelEMA(
+                raw_p,
+                decay=float(ema_decay),
+                update_every=int(getattr(cfg, "ema_update_every", 1) or 1),
+                device=str(getattr(cfg, "ema_device", "cpu") or "cpu"),
+            )
+            if cfg.resume and cfg.checkpoint_path is not None:
+                ema_file = cfg.checkpoint_path / "training_state" / "ema_state.safetensors"
+                if ema_file.is_file():
+                    model_ema.load(ema_file)
+                    logging.info("[OpenPI-Parity] Resumed EMA shadow from %s", ema_file)
+            logging.info(
+                "[OpenPI-Parity] FP32 EMA active: decay=%.4f update_every=%d eff_decay=%.5f device=%s tensors=%d",
+                model_ema.decay, model_ema.update_every, model_ema.eff_decay, model_ema.device, len(model_ema.shadow),
+            )
         logging.info("Start offline training on a fixed dataset")
 
+    grad_accum = max(1, int(getattr(cfg, "gradient_accumulation_steps", 1) or 1))
     for _ in range(step, cfg.steps):
-        start_time = time.perf_counter()
-        batch = next(dl_iter)
-        batch = preprocessor(batch)
-        train_tracker.dataloading_s = time.perf_counter() - start_time
+        dl_s = 0.0
+        output_dict = {}
+        for _ga in range(grad_accum):
+            start_time = time.perf_counter()
+            batch = next(dl_iter)
+            batch = preprocessor(batch)
+            dl_s += time.perf_counter() - start_time
+            train_tracker, output_dict = update_policy(
+                train_tracker,
+                policy,
+                batch,
+                optimizer,
+                cfg.optimizer.grad_clip_norm,
+                accelerator=accelerator,
+                lr_scheduler=lr_scheduler,
+            )
+        train_tracker.dataloading_s = dl_s
 
-        train_tracker, output_dict = update_policy(
-            train_tracker,
-            policy,
-            batch,
-            optimizer,
-            cfg.optimizer.grad_clip_norm,
-            accelerator=accelerator,
-            lr_scheduler=lr_scheduler,
-        )
-
-        # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
-        # increment `step` here.
+        # Note: eval and checkpoint happens *after* the `step`th optimizer update has completed.
         step += 1
+        if model_ema is not None:
+            model_ema.update(accelerator.unwrap_model(policy), step)
         train_tracker.step()
         is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0 and is_main_process
         is_saving_step = step % cfg.save_freq == 0 or step == cfg.steps
@@ -360,24 +514,43 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
             train_tracker.reset_averages()
 
         if cfg.save_checkpoint and is_saving_step:
+            checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
+            raw_opt = getattr(optimizer, "optimizer", optimizer)
+            is_zero_opt = type(raw_opt).__name__ == "ZeroRedundancyOptimizer"
+            save_opt_flag = bool(getattr(cfg, "save_optimizer_state", True))
             if is_main_process:
                 logging.info(f"Checkpoint policy after step {step}")
-                checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
-                save_checkpoint(
-                    checkpoint_dir=checkpoint_dir,
-                    step=step,
-                    cfg=cfg,
-                    policy=accelerator.unwrap_model(policy),
-                    optimizer=optimizer,
-                    scheduler=lr_scheduler,
-                    preprocessor=preprocessor,
-                    postprocessor=postprocessor,
-                )
+                raw_policy = accelerator.unwrap_model(policy)
+                ema_backup = None
+                if model_ema is not None and model_ema.updates > 0:
+                    # Export EMA-smoothed weights in pretrained_model (identical to OpenPI JAX)
+                    ema_backup = model_ema.swap_in(raw_policy)
+                    logging.info("[OpenPI-Parity] Saving EMA-smoothed weights (%d EMA updates)", model_ema.updates)
+                try:
+                    save_checkpoint(
+                        checkpoint_dir=checkpoint_dir,
+                        step=step,
+                        cfg=cfg,
+                        policy=raw_policy,
+                        optimizer=(None if (is_zero_opt or not save_opt_flag) else optimizer),
+                        scheduler=lr_scheduler,
+                        preprocessor=preprocessor,
+                        postprocessor=postprocessor,
+                    )
+                    if model_ema is not None:
+                        model_ema.save(checkpoint_dir / "training_state" / "ema_state.safetensors")
+                finally:
+                    if ema_backup is not None:
+                        model_ema.restore(raw_policy, ema_backup)
                 update_last_checkpoint(checkpoint_dir)
                 if wandb_logger:
                     wandb_logger.log_policy(checkpoint_dir)
 
             accelerator.wait_for_everyone()
+            if is_zero_opt and save_opt_flag:
+                shard_path = checkpoint_dir / "training_state" / f"optimizer_shard_rank{accelerator.process_index}.pt"
+                torch.save(raw_opt.optim.state_dict(), shard_path)
+                accelerator.wait_for_everyone()
 
         if cfg.env and is_eval_step:
             if is_main_process:

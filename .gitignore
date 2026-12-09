@@ -183,3 +183,12 @@ outputs/
 *.urdf
 *.xml
 *.part
+models/
+datasets/
+data_raw/
+hf/
+work/
+Miniforge3-*.sh
+*.safetensors
+*.ckpt
+*.whl

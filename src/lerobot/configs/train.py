@@ -67,6 +67,13 @@ class TrainPipelineConfig(HubMixin):
     checkpoint_path: Path | None = field(init=False, default=None)
     # Rename map for the observation to override the image and state keys
     rename_map: dict[str, str] = field(default_factory=dict)
+    # OpenPI-parity EMA & gradient accumulation (defaults disabled for backward compatibility)
+    ema_decay: float | None = None
+    ema_update_every: int = 1
+    ema_device: str = "cpu"
+    gradient_accumulation_steps: int = 1
+    shard_optimizer: bool = False
+    save_optimizer_state: bool = True
 
     def validate(self) -> None:
         # HACK: We parse again the cli args here to get the pretrained paths if there was some.

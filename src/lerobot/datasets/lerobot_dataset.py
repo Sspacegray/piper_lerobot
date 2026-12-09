@@ -1035,7 +1035,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if self.image_transforms is not None:
             image_keys = self.meta.camera_keys
             for cam in image_keys:
-                item[cam] = self.image_transforms(item[cam])
+                if hasattr(self.image_transforms, "apply_for_camera"):
+                    item[cam] = self.image_transforms.apply_for_camera(item[cam], cam)
+                else:
+                    item[cam] = self.image_transforms(item[cam])
 
         # Add task as a string
         task_idx = item["task_index"].item()

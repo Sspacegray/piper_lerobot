@@ -624,3 +624,123 @@ def aggregate_stats(stats_list: list[dict[str, dict]]) -> dict[str, dict[str, np
         aggregated_stats[key] = aggregate_feature_stats(stats_with_key)
 
     return aggregated_stats
+
+
+def compute_relative_action_stats(
+    hf_dataset,
+    features: dict,
+    chunk_size: int,
+    exclude_joints: list[str] | None = None,
+    max_chunks: int = 250_000,
+) -> dict[str, np.ndarray]:
+    """Compute quantile & moment normalization statistics for relative (delta) action chunks.
+
+    Mirrors OpenPI's DeltaActions norm stats: for every valid single-episode chunk
+    [t, t + chunk_size), computes `rel = action[t:t+chunk_size] - state[t] * mask`,
+    keeping excluded dims (e.g. gripper) absolute.
+    """
+    import logging
+    from lerobot.processor.relative_action_processor import RelativeActionsProcessorStep
+
+    if exclude_joints is None:
+        exclude_joints = []
+
+    action_dim = int(features["action"]["shape"][0])
+    action_names = features.get("action", {}).get("names")
+    mask_step = RelativeActionsProcessorStep(
+        enabled=True,
+        exclude_joints=list(exclude_joints),
+        action_names=list(action_names) if action_names is not None else None,
+    )
+    mask = np.array(mask_step._build_mask(action_dim), dtype=np.float32)
+
+    ds_np = hf_dataset.with_format("numpy") if hasattr(hf_dataset, "with_format") else hf_dataset
+    all_actions = np.asarray(ds_np["action"], dtype=np.float32)
+    all_states = np.asarray(ds_np["observation.state"], dtype=np.float32)
+    ep_idx = np.asarray(ds_np["episode_index"]).reshape(-1)
+
+    n_total = len(ep_idx)
+    if n_total < chunk_size:
+        raise ValueError(f"Dataset has fewer frames ({n_total}) than chunk_size ({chunk_size})")
+
+    valid_starts = np.nonzero(ep_idx[: n_total - chunk_size + 1] == ep_idx[chunk_size - 1 :])[0]
+    if len(valid_starts) == 0:
+        raise RuntimeError(f"No valid single-episode chunks found (n_total={n_total}, chunk_size={chunk_size})")
+
+    if len(valid_starts) > max_chunks:
+        stride_idx = np.linspace(0, len(valid_starts) - 1, max_chunks, dtype=np.int64)
+        valid_starts = valid_starts[stride_idx]
+
+    offsets = np.arange(chunk_size, dtype=np.int64)[None, :]
+    chunk_indices = valid_starts[:, None] + offsets  # (N, H)
+    # Process in memory-safe batches to avoid huge temporary allocations
+    batch_sz = 50_000
+    rel_parts = []
+    for i in range(0, len(valid_starts), batch_sz):
+        idx_b = chunk_indices[i : i + batch_sz]
+        s_b = all_states[valid_starts[i : i + batch_sz], :action_dim] * mask[None, :]  # (B, D)
+        a_b = all_actions[idx_b]  # (B, H, D)
+        rel_b = a_b - s_b[:, None, :]
+        rel_parts.append(rel_b.reshape(-1, action_dim))
+
+    rel_flat = np.concatenate(rel_parts, axis=0)  # (N*H, D)
+    qs = np.quantile(rel_flat, [0.01, 0.10, 0.50, 0.90, 0.99], axis=0).astype(np.float64)
+    stats = {
+        "min": rel_flat.min(axis=0).astype(np.float64),
+        "max": rel_flat.max(axis=0).astype(np.float64),
+        "mean": rel_flat.mean(axis=0, dtype=np.float64),
+        "std": rel_flat.std(axis=0, dtype=np.float64),
+        "count": np.array([len(rel_flat)], dtype=np.int64),
+        "q01": qs[0],
+        "q10": qs[1],
+        "q50": qs[2],
+        "q90": qs[3],
+        "q99": qs[4],
+    }
+    logging.info(
+        "Computed relative action stats over %d chunks (%d rows), mask=%s: q01=%s q99=%s",
+        len(valid_starts),
+        len(rel_flat),
+        mask.astype(int).tolist(),
+        np.round(stats["q01"], 4).tolist(),
+        np.round(stats["q99"], 4).tolist(),
+    )
+    return stats
+
+
+def compute_global_state_stats(
+    hf_dataset,
+    key: str = "observation.state",
+) -> dict[str, np.ndarray]:
+    """Compute true global quantile & moment stats across all frames.
+
+    Fixes LeRobot v3 meta/stats.json which averages per-episode q01/q99 across episodes
+    (narrowing state ranges by up to 50% and corrupting Pi05 discrete state tokens).
+    """
+    import logging
+
+    ds_np = hf_dataset.with_format("numpy") if hasattr(hf_dataset, "with_format") else hf_dataset
+    arr = np.asarray(ds_np[key], dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    qs = np.quantile(arr, [0.01, 0.10, 0.50, 0.90, 0.99], axis=0).astype(np.float64)
+    stats = {
+        "min": arr.min(axis=0).astype(np.float64),
+        "max": arr.max(axis=0).astype(np.float64),
+        "mean": arr.mean(axis=0, dtype=np.float64),
+        "std": arr.std(axis=0, dtype=np.float64),
+        "count": np.array([len(arr)], dtype=np.int64),
+        "q01": qs[0],
+        "q10": qs[1],
+        "q50": qs[2],
+        "q90": qs[3],
+        "q99": qs[4],
+    }
+    logging.info(
+        "Computed true global %s stats over %d frames: q01=%s q99=%s",
+        key,
+        len(arr),
+        np.round(stats["q01"], 4).tolist(),
+        np.round(stats["q99"], 4).tolist(),
+    )
+    return stats

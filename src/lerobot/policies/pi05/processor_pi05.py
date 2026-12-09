@@ -25,6 +25,8 @@ from lerobot.configs.types import PipelineFeatureType, PolicyFeature
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
 from lerobot.policies.pi05.modeling_pi05 import pad_vector
 from lerobot.processor import (
+    AbsoluteActionsProcessorStep,
+    RelativeActionsProcessorStep,
     AddBatchDimensionProcessorStep,
     DeviceProcessorStep,
     NormalizerProcessorStep,
@@ -129,10 +131,25 @@ def make_pi05_pre_post_processors(
         A tuple containing the configured pre-processor and post-processor pipelines.
     """
 
-    # Add remaining processors
+    use_rel = bool(getattr(config, "use_relative_actions", False))
+    relative_step = (
+        RelativeActionsProcessorStep(
+            enabled=True,
+            exclude_joints=list(getattr(config, "relative_exclude_joints", ["gripper"])),
+            action_names=getattr(config, "action_feature_names", None),
+        )
+        if use_rel
+        else None
+    )
+
+    # OpenPI order: raw -> relative (if enabled) -> normalize -> tokenize -> device
     input_steps: list[ProcessorStep] = [
         RenameObservationsProcessorStep(rename_map={}),  # To mimic the same processor as pretrained one
         AddBatchDimensionProcessorStep(),
+    ]
+    if relative_step is not None:
+        input_steps.append(relative_step)
+    input_steps.extend([
         # NOTE: NormalizerProcessorStep MUST come before Pi05PrepareStateTokenizerProcessorStep
         # because the tokenizer step expects normalized state in [-1, 1] range for discretization
         NormalizerProcessorStep(
@@ -148,14 +165,16 @@ def make_pi05_pre_post_processors(
             padding="max_length",
         ),
         DeviceProcessorStep(device=config.device),
-    ]
+    ])
 
     output_steps: list[ProcessorStep] = [
         UnnormalizerProcessorStep(
             features=config.output_features, norm_map=config.normalization_mapping, stats=dataset_stats
         ),
-        DeviceProcessorStep(device="cpu"),
     ]
+    if relative_step is not None:
+        output_steps.append(AbsoluteActionsProcessorStep(enabled=True, relative_step=relative_step))
+    output_steps.append(DeviceProcessorStep(device="cpu"))
 
     return (
         PolicyProcessorPipeline[dict[str, Any], dict[str, Any]](

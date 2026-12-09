@@ -176,6 +176,48 @@ class ProcessorConfigKwargs(TypedDict, total=False):
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None
 
 
+def _ensure_and_reconnect_relative_steps(
+    policy_cfg: PreTrainedConfig,
+    preprocessor: PolicyProcessorPipeline,
+    postprocessor: PolicyProcessorPipeline,
+) -> None:
+    from lerobot.processor import (
+        AbsoluteActionsProcessorStep,
+        NormalizerProcessorStep,
+        RelativeActionsProcessorStep,
+        UnnormalizerProcessorStep,
+    )
+
+    rel_step = next((s for s in preprocessor.steps if isinstance(s, RelativeActionsProcessorStep)), None)
+    if rel_step is None and bool(getattr(policy_cfg, "use_relative_actions", False)):
+        rel_step = RelativeActionsProcessorStep(
+            enabled=True,
+            exclude_joints=list(getattr(policy_cfg, "relative_exclude_joints", ["gripper"])),
+            action_names=getattr(policy_cfg, "action_feature_names", None),
+        )
+        norm_idx = next((i for i, s in enumerate(preprocessor.steps) if isinstance(s, NormalizerProcessorStep)), 0)
+        preprocessor.steps.insert(norm_idx, rel_step)
+
+    if rel_step is None:
+        return
+
+    if bool(getattr(policy_cfg, "use_relative_actions", False)):
+        rel_step.enabled = True
+        if getattr(policy_cfg, "action_feature_names", None) and rel_step.action_names is None:
+            rel_step.action_names = list(policy_cfg.action_feature_names)
+
+    abs_step = next((s for s in postprocessor.steps if isinstance(s, AbsoluteActionsProcessorStep)), None)
+    if abs_step is None and rel_step.enabled:
+        abs_step = AbsoluteActionsProcessorStep(enabled=True, relative_step=rel_step)
+        unnorm_idx = next(
+            (i for i, s in enumerate(postprocessor.steps) if isinstance(s, UnnormalizerProcessorStep)),
+            len(postprocessor.steps) - 1,
+        )
+        postprocessor.steps.insert(unnorm_idx + 1, abs_step)
+    elif abs_step is not None:
+        abs_step.relative_step = rel_step
+
+
 def make_pre_post_processors(
     policy_cfg: PreTrainedConfig,
     pretrained_path: str | None = None,
@@ -228,26 +270,26 @@ def make_pre_post_processors(
             kwargs["preprocessor_overrides"] = preprocessor_overrides
             kwargs["postprocessor_overrides"] = postprocessor_overrides
 
-        return (
-            PolicyProcessorPipeline.from_pretrained(
-                pretrained_model_name_or_path=pretrained_path,
-                config_filename=kwargs.get(
-                    "preprocessor_config_filename", f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json"
-                ),
-                overrides=kwargs.get("preprocessor_overrides", {}),
-                to_transition=batch_to_transition,
-                to_output=transition_to_batch,
+        pre_pipe = PolicyProcessorPipeline.from_pretrained(
+            pretrained_model_name_or_path=pretrained_path,
+            config_filename=kwargs.get(
+                "preprocessor_config_filename", f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json"
             ),
-            PolicyProcessorPipeline.from_pretrained(
-                pretrained_model_name_or_path=pretrained_path,
-                config_filename=kwargs.get(
-                    "postprocessor_config_filename", f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json"
-                ),
-                overrides=kwargs.get("postprocessor_overrides", {}),
-                to_transition=policy_action_to_transition,
-                to_output=transition_to_policy_action,
-            ),
+            overrides=kwargs.get("preprocessor_overrides", {}),
+            to_transition=batch_to_transition,
+            to_output=transition_to_batch,
         )
+        post_pipe = PolicyProcessorPipeline.from_pretrained(
+            pretrained_model_name_or_path=pretrained_path,
+            config_filename=kwargs.get(
+                "postprocessor_config_filename", f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json"
+            ),
+            overrides=kwargs.get("postprocessor_overrides", {}),
+            to_transition=policy_action_to_transition,
+            to_output=transition_to_policy_action,
+        )
+        _ensure_and_reconnect_relative_steps(policy_cfg, pre_pipe, post_pipe)
+        return (pre_pipe, post_pipe)
 
     # Create a new processor based on policy type
     if isinstance(policy_cfg, TDMPCConfig):
@@ -389,6 +431,10 @@ def make_policy(
     kwargs = {}
     if ds_meta is not None:
         features = dataset_to_policy_features(ds_meta.features)
+        if hasattr(cfg, "action_feature_names") and getattr(cfg, "action_feature_names", None) is None:
+            act_names = (ds_meta.features.get("action") or {}).get("names")
+            if act_names:
+                cfg.action_feature_names = list(act_names)
     else:
         if not cfg.pretrained_path:
             logging.warning(

@@ -35,6 +35,36 @@ def make_optimizer_and_scheduler(
         tuple[Optimizer, LRScheduler | None]: The couple (Optimizer, Scheduler). Scheduler can be `None`.
     """
     params = policy.get_optim_params() if cfg.use_policy_training_preset else policy.parameters()
-    optimizer = cfg.optimizer.build(params)
+    import torch
+    if (
+        getattr(cfg, "shard_optimizer", False)
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        from dataclasses import asdict
+        import logging
+        from torch.distributed.optim import ZeroRedundancyOptimizer
+
+        opt_cls_map = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}
+        opt_cls = opt_cls_map.get(cfg.optimizer.type)
+        if opt_cls is None:
+            raise ValueError(f"shard_optimizer unsupported for optimizer type={cfg.optimizer.type}")
+        kwargs = asdict(cfg.optimizer)
+        kwargs.pop("grad_clip_norm", None)
+        optimizer = ZeroRedundancyOptimizer(
+            params,
+            optimizer_class=opt_cls,
+            parameters_as_bucket_view=False,
+            **kwargs,
+        )
+        if torch.distributed.get_rank() == 0:
+            logging.info(
+                "[OpenPI-Parity] ZeroRedundancyOptimizer (%s) active across %d ranks",
+                opt_cls.__name__,
+                torch.distributed.get_world_size(),
+            )
+    else:
+        optimizer = cfg.optimizer.build(params)
     lr_scheduler = cfg.scheduler.build(optimizer, cfg.steps) if cfg.scheduler is not None else None
     return optimizer, lr_scheduler

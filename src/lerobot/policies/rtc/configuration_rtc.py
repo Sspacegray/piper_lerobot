@@ -36,6 +36,11 @@ class RTCConfig:
 
     # Infrastructure
     enabled: bool = False
+    # RTC inference mode:
+    # - "guided": inference-time pseudoinverse guidance (autograd VJP; works with any pi05 checkpoint)
+    # - "trained": training-time action conditioning (hard-prefix inpainting, no autograd;
+    #              requires a checkpoint trained with policy.rtc_training_max_delay > 0)
+    mode: str = "guided"
 
     # Core RTC settings
     # Todo change to exp
@@ -49,6 +54,8 @@ class RTCConfig:
 
     def __post_init__(self):
         """Validate RTC configuration parameters."""
+        if self.mode not in ("guided", "trained"):
+            raise ValueError(f"RTC mode must be 'guided' or 'trained', got {self.mode!r}")
         if self.max_guidance_weight <= 0:
             raise ValueError(f"max_guidance_weight must be positive, got {self.max_guidance_weight}")
         if self.debug_maxlen <= 0:

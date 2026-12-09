@@ -71,15 +71,17 @@ def get_safe_dtype(target_dtype, device_type):
     return target_dtype
 
 
-def create_sinusoidal_pos_embedding(  # see openpi `create_sinusoidal_pos_embedding` (exact copy)
+def create_sinusoidal_pos_embedding(  # see openpi `create_sinusoidal_pos_embedding` (extended for 2D tokenwise time)
     time: torch.Tensor, dimension: int, min_period: float, max_period: float, device="cpu"
 ) -> Tensor:
-    """Computes sine-cosine positional embedding vectors for scalar positions."""
+    """Computes sine-cosine positional embedding vectors for 1D `(B,)` or 2D `(B, T)` scalar positions."""
     if dimension % 2 != 0:
         raise ValueError(f"dimension ({dimension}) must be divisible by 2")
 
-    if time.ndim != 1:
-        raise ValueError("The time tensor is expected to be of shape `(batch_size, )`.")
+    if time.ndim not in (1, 2):
+        raise ValueError(
+            "The time tensor is expected to be of shape `(batch_size,)` or `(batch_size, chunk_size)`."
+        )
 
     dtype = get_safe_dtype(torch.float64, device.type)
     fraction = torch.linspace(0.0, 1.0, dimension // 2, dtype=dtype, device=device)
@@ -87,8 +89,112 @@ def create_sinusoidal_pos_embedding(  # see openpi `create_sinusoidal_pos_embedd
 
     # Compute the outer product
     scaling_factor = 1.0 / period * 2 * math.pi
-    sin_input = scaling_factor[None, :] * time[:, None]
-    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=1)
+    sin_input = scaling_factor * time[..., None]
+    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=-1)
+
+
+def _ensure_gemma_rmsnorm_supports_tokenwise_cond() -> None:
+    """Allow GemmaRMSNorm.forward to accept both [B, D] and per-token [B, T, D] cond tensors.
+
+    The patched transformers GemmaRMSNorm unconditionally does
+    ``if len(x.shape) == 3: modulation = modulation.unsqueeze(1)``, which expands a 3D
+    per-token modulation ``[B, T, 3*D]`` into 4D ``[B, 1, T, 3*D]``. Training-time RTC
+    requires per-action timesteps (t=0 on clean prefix, t=tau on noisy postfix), so
+    adarms_cond has shape ``[B, T, D]``. Guarding the unsqueeze on ``modulation.ndim == 2``
+    keeps 2D cond bit-for-bit identical while enabling 3D per-token conditioning even
+    inside immutable Docker images.
+    """
+    if modeling_gemma is None:
+        return
+    cls = getattr(modeling_gemma, "GemmaRMSNorm", None)
+    if cls is None or getattr(cls, "_ttrtc_3d_cond_patched", False):
+        return
+
+    def _forward_with_tokenwise_cond(self, x, cond=None):
+        dtype = x.dtype
+        normed_inputs = self._norm(x)
+        if cond is None or self.dense is None:
+            normed_inputs = normed_inputs * (1.0 + self.weight.float())
+            return normed_inputs.to(dtype), None
+        if cond.shape[-1] != self.cond_dim:
+            raise ValueError(f"Expected cond dimension {self.cond_dim}, got {cond.shape[-1]}")
+        modulation = self.dense(cond)
+        if x.ndim == 3 and modulation.ndim == 2:
+            modulation = modulation.unsqueeze(1)
+        scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
+        normed_inputs = normed_inputs * (1 + scale.to(torch.float32)) + shift.to(torch.float32)
+        return normed_inputs.to(dtype), gate.to(dtype)
+
+    cls.forward = _forward_with_tokenwise_cond
+    cls._ttrtc_3d_cond_patched = True
+
+
+def _sample_rtc_prefix_mask(
+    batch_size: int, action_horizon: int, max_delay: int, device: torch.device
+) -> Tensor | None:
+    """Sample a clean action-prefix boolean mask ``[B, T]`` independently per training example.
+
+    Each example draws ``d ~ Uniform{0, 1, ..., max_delay}``. Positions ``< d`` receive
+    clean ground-truth actions at flow time ``t = 0`` and are excluded from the MSE loss.
+    """
+    if max_delay <= 0:
+        return None
+    delays = torch.randint(0, max_delay + 1, (batch_size,), device=device)
+    positions = torch.arange(action_horizon, device=device)
+    return positions.unsqueeze(0) < delays.unsqueeze(1)
+
+
+def _prepare_trained_rtc_prefix(
+    x_t: Tensor,
+    prev_chunk_left_over: Tensor | None,
+    inference_delay: int | None,
+    training_max_delay: int,
+) -> tuple[Tensor | None, Tensor | None]:
+    """Validate and pad a hard action prefix for training-time RTC inference.
+
+    Returns ``(prefix_actions, prefix_mask)`` where ``prefix_actions`` matches ``x_t``
+    shape ``(B, chunk_size, max_action_dim)`` (zero-padded in unused action dims, identical
+    to ``prepare_action`` during training) and ``prefix_mask`` is ``bool[B, chunk_size]``.
+    Returns ``(None, None)`` when no prefix applies (first chunk or ``inference_delay == 0``).
+    """
+    if prev_chunk_left_over is None or inference_delay is None:
+        return None, None
+
+    delay = int(inference_delay)
+    if delay < 0:
+        raise ValueError(f"inference_delay must be >= 0, got {delay}")
+    if delay == 0:
+        return None, None
+    if delay > training_max_delay:
+        raise ValueError(
+            f"inference_delay ({delay}) exceeds checkpoint rtc_training_max_delay ({training_max_delay})."
+        )
+
+    prev = prev_chunk_left_over.to(device=x_t.device, dtype=x_t.dtype)
+    if prev.ndim == 2:
+        prev = prev.unsqueeze(0)
+    if prev.ndim != 3:
+        raise ValueError(f"prev_chunk_left_over must be 2D or 3D, got shape {tuple(prev.shape)}")
+
+    batch_size, action_horizon, max_action_dim = x_t.shape
+    if prev.shape[0] == 1 and batch_size > 1:
+        prev = prev.expand(batch_size, -1, -1)
+    elif prev.shape[0] != batch_size:
+        raise ValueError(
+            f"prev_chunk_left_over batch size ({prev.shape[0]}) does not match x_t ({batch_size})"
+        )
+
+    prefix_len = min(delay, int(prev.shape[1]), action_horizon - 1)
+    if prefix_len <= 0:
+        return None, None
+
+    act_dim = min(int(prev.shape[2]), max_action_dim)
+    prefix_actions = torch.zeros_like(x_t)
+    prefix_actions[:, :prefix_len, :act_dim] = prev[:, :prefix_len, :act_dim]
+
+    positions = torch.arange(action_horizon, device=x_t.device)
+    prefix_mask = (positions < prefix_len).unsqueeze(0).expand(batch_size, action_horizon)
+    return prefix_actions, prefix_mask
 
 
 def sample_beta(alpha, beta, bsize, device):  # see openpi `sample_beta` (exact copy)
@@ -340,6 +446,7 @@ class PaliGemmaWithExpertModel(
         if use_adarms is None:
             use_adarms = [False, False]
         super().__init__()
+        _ensure_gemma_rmsnorm_supports_tokenwise_cond()
 
         vlm_config_hf = CONFIG_MAPPING["paligemma"]()
         vlm_config_hf._vocab_size = 257152  # noqa: SLF001
@@ -568,6 +675,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     def _rtc_enabled(self):
         return self.config.rtc_config is not None and self.config.rtc_config.enabled
 
+    def _rtc_mode(self) -> str:
+        if not self._rtc_enabled():
+            return "none"
+        return str(getattr(self.config.rtc_config, "mode", "guided"))
+
     def _apply_checkpoint(self, func, *args, **kwargs):
         """Helper method to apply gradient checkpointing if enabled."""
         if self.gradient_checkpointing_enabled and self.training:
@@ -687,20 +799,48 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, images, img_masks, tokens, masks, actions, noise=None, time=None) -> Tensor:
-        """Do a full training forward pass and compute the loss."""
+    def forward(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        actions,
+        noise=None,
+        time=None,
+        prefix_mask: Tensor | None = None,
+    ) -> Tensor:
+        """Do a full training forward pass and compute per-element flow-matching MSE loss.
+
+        When ``self.config.rtc_training_max_delay > 0`` (or an explicit ``prefix_mask`` is
+        passed), prefix action tokens receive clean ground-truth actions at flow time ``t = 0``
+        via per-token adaRMS conditioning and their loss entries are zeroed out.
+        """
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
 
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)
 
-        time_expanded = time[:, None, None]
+        if prefix_mask is None and self.config.rtc_training_max_delay > 0:
+            prefix_mask = _sample_rtc_prefix_mask(
+                actions.shape[0], actions.shape[1], self.config.rtc_training_max_delay, actions.device
+            )
+
+        if prefix_mask is not None:
+            token_time = time[:, None].expand(actions.shape[0], actions.shape[1])
+            token_time = torch.where(prefix_mask, torch.zeros_like(token_time), token_time)
+            time_expanded = token_time[:, :, None]
+            suffix_time = token_time
+        else:
+            time_expanded = time[:, None, None]
+            suffix_time = time
+
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, suffix_time)
 
         if (
             self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
@@ -740,7 +880,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        losses = F.mse_loss(u_t, v_t, reduction="none")
+        if prefix_mask is not None:
+            losses = losses * (~prefix_mask).unsqueeze(-1).to(dtype=losses.dtype)
+        return losses
 
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
@@ -789,6 +932,45 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         x_t = noise
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+        if self._rtc_enabled() and self._rtc_mode() == "trained":
+            if self.config.rtc_training_max_delay <= 0:
+                raise ValueError(
+                    "RTC mode='trained' requires a checkpoint trained with policy.rtc_training_max_delay > 0."
+                )
+            prefix_actions, prefix_mask = _prepare_trained_rtc_prefix(
+                x_t=x_t,
+                prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+                inference_delay=kwargs.get("inference_delay"),
+                training_max_delay=self.config.rtc_training_max_delay,
+            )
+            prefix_mask_3d = prefix_mask.unsqueeze(-1) if prefix_mask is not None else None
+            if prefix_mask_3d is not None:
+                x_t = torch.where(prefix_mask_3d, prefix_actions, x_t)
+
+            while time >= -dt / 2:
+                # Always pass fixed-shape 2D token_time [B, chunk_size] so torch.compile uses one graph.
+                token_time = time.expand(bsize, self.config.chunk_size)
+                if prefix_mask is not None:
+                    token_time = torch.where(prefix_mask, torch.zeros_like(token_time), token_time)
+                v_t = self.denoise_step(
+                    prefix_pad_masks=prefix_pad_masks,
+                    past_key_values=past_key_values,
+                    x_t=x_t,
+                    timestep=token_time,
+                )
+                if prefix_mask_3d is not None:
+                    x_t = torch.where(prefix_mask_3d, prefix_actions, x_t + dt * v_t)
+                else:
+                    x_t = x_t + dt * v_t
+
+                if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
+                    self.rtc_processor.track(time=time, x_t=x_t, v_t=v_t)
+
+                time += dt
+
+            return x_t
+
         while time >= -dt / 2:
             expanded_time = time.expand(bsize)
 
@@ -1091,6 +1273,14 @@ class PI05Policy(PreTrainedPolicy):
         # Create processor if config provided
         # If RTC is not enabled - we can still track the denoising data
         if self.config.rtc_config is not None:
+            if (
+                self.config.rtc_config.enabled
+                and getattr(self.config.rtc_config, "mode", "guided") == "trained"
+                and self.config.rtc_training_max_delay <= 0
+            ):
+                raise ValueError(
+                    "RTC mode='trained' requires a checkpoint trained with policy.rtc_training_max_delay > 0."
+                )
             self.rtc_processor = RTCProcessor(self.config.rtc_config)
 
             model_value = getattr(self, "model", None)
@@ -1140,12 +1330,18 @@ class PI05Policy(PreTrainedPolicy):
                 # Convert [B, C, H, W] to [B, H, W, C] for processing
                 img = img.permute(0, 2, 3, 1)
 
-            # from openpi preprocess_observation_pytorch: Resize with padding if needed
-            if img.shape[1:3] != self.config.image_resolution:
-                img = resize_with_pad_torch(img, *self.config.image_resolution)
+            if getattr(self.config, "fix_pad_order", False):
+                # OpenPI parity: scale [0,1]->[-1,1] BEFORE resize_with_pad_torch so pad bars stay -1.0 (not -3.0)
+                img = img * 2.0 - 1.0
+                if img.shape[1:3] != self.config.image_resolution:
+                    img = resize_with_pad_torch(img, *self.config.image_resolution)
+            else:
+                # Legacy LeRobot order preserved for existing checkpoints
+                if img.shape[1:3] != self.config.image_resolution:
+                    img = resize_with_pad_torch(img, *self.config.image_resolution)
 
-            # Normalize from [0,1] to [-1,1] as expected by siglip
-            img = img * 2.0 - 1.0
+                # Normalize from [0,1] to [-1,1] as expected by siglip
+                img = img * 2.0 - 1.0
 
             # from openpi preprocess_observation_pytorch: Convert back to [B, C, H, W] format if it was originally channels-first
             if is_channels_first:
@@ -1215,18 +1411,32 @@ class PI05Policy(PreTrainedPolicy):
 
         actions = self.prepare_action(batch)
 
+        prefix_mask = _sample_rtc_prefix_mask(
+            actions.shape[0],
+            actions.shape[1],
+            self.config.rtc_training_max_delay,
+            actions.device,
+        )
+
         # Compute loss (no separate state needed for PI05)
-        losses = self.model.forward(images, img_masks, tokens, masks, actions)
+        losses = self.model.forward(images, img_masks, tokens, masks, actions, prefix_mask=prefix_mask)
 
         # Truncate losses to actual action dimensions
         original_action_dim = self.config.output_features[ACTION].shape[0]
         losses = losses[:, :, :original_action_dim]
 
-        loss = losses.mean()
+        if prefix_mask is not None:
+            postfix_mask = (~prefix_mask).unsqueeze(-1).to(dtype=losses.dtype)
+            denom = postfix_mask.sum().clamp_min(1.0)
+            loss = losses.sum() / (denom * original_action_dim)
+            loss_per_dim = (losses.sum(dim=(0, 1)) / denom).detach().cpu().numpy().tolist()
+        else:
+            loss = losses.mean()
+            loss_per_dim = losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist()
 
         loss_dict = {
             "loss": loss.item(),
-            "loss_per_dim": losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
+            "loss_per_dim": loss_per_dim,
         }
 
         return loss, loss_dict

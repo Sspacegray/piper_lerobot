@@ -49,11 +49,22 @@ class PI05Config(PreTrainedConfig):
 
     # Real-Time Chunking (RTC) configuration
     rtc_config: RTCConfig | None = None
+    # Training-time Real-Time Chunking (Black et al., arXiv:2512.05964):
+    # When > 0, each training sample independently draws a clean action prefix length
+    # d ~ Uniform{0, ..., rtc_training_max_delay} with t=0 on prefix tokens and MSE loss
+    # computed only on postfix tokens. 0 disables training-time RTC (default).
+    rtc_training_max_delay: int = 0
 
     image_resolution: tuple[int, int] = (224, 224)  # see openpi `preprocessing_pytorch.py`
 
     # Add empty images. Used to add empty cameras when no image features are present.
     empty_cameras: int = 0
+
+    # OpenPI-parity options (default False for 100% backward compatibility with existing checkpoints)
+    use_relative_actions: bool = False
+    relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
+    action_feature_names: list[str] | None = None
+    fix_pad_order: bool = False
 
     tokenizer_max_length: int = 200  # see openpi `__post_init__`
 
@@ -104,6 +115,17 @@ class PI05Config(PreTrainedConfig):
 
         if self.dtype not in ["bfloat16", "float32"]:
             raise ValueError(f"Invalid dtype: {self.dtype}")
+
+        if self.rtc_training_max_delay < 0:
+            raise ValueError(
+                f"rtc_training_max_delay must be >= 0, got {self.rtc_training_max_delay}"
+            )
+
+        if self.rtc_training_max_delay >= self.chunk_size:
+            raise ValueError(
+                f"rtc_training_max_delay ({self.rtc_training_max_delay}) must be strictly smaller "
+                f"than chunk_size ({self.chunk_size})"
+            )
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""
